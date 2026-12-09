@@ -12,6 +12,9 @@ output:
 ## INstallation de packages et prises en main de la donnée 
 
 ```{r}
+## La direction de mes fichiers 
+setwd("/Users/keevsonval/Documents/GitHub/dpe-consommation-reelle")
+
 #install.packages("data.table")
 library(data.table)
 library(janitor)
@@ -19,9 +22,9 @@ library(stringi)
 library(glmnet)                    # install.packages("glmnet") une seule fois
 source("selection_variables.R")    # charge les fonctions du protocole
 
+suivi <- data.table(etape = character(), N = integer())
+noter <- function(etape, dt) suivi <<- rbind(suivi, data.table(etape = etape, N = nrow(dt)))
 
-## La direction de mes fichiers 
-setwd("/Users/keevsonval/Documents/GitHub/dpe-consommation-reelle")
 
 ## lecture plus rapide avec fread 
 
@@ -62,6 +65,7 @@ setdiff(names(dpe_neufs), names(dpe_existants)) # cela nous dit quelles sont pre
 ##Empilement 
 
 dpe_complet <- rbindlist(list(existant = dpe_existants, neuf = dpe_neufs), fill = T, idcol = "source")
+noter("Stacked DPE (existing + new)", dpe_complet)  
 dim(dpe_complet)
 table(dpe_complet$source) # ce qui nous permet de revenir à l'etape initiale
 
@@ -106,7 +110,7 @@ harmoniser_code_commune <- function(code) {
 
 # 1. Des noms de colonnes Enedis plus simples
 enedis <- clean_names(enedis)
-names(enedis$cle)
+names(enedis)
 
 # 2. La fonction qui normalise 
 normaliser <- function(x) {
@@ -320,19 +324,21 @@ nrow(dpe_complet)                         # point de départ : 226 922
 
 # Filtre 1 : on garde seulement les appartements
 dpe <- dpe_complet[type_batiment == "appartement"]
+noter("Apartments only", dpe)     
 nrow(dpe)
 
 # Filtre 2 : surface connue et plausible (entre 9 et 250 m²)
 dpe <- dpe[!is.na(surface_habitable_logement) &
            surface_habitable_logement >= 9 &
            surface_habitable_logement <= 250]
+noter("Plausible surface (9-250 m²)", dpe) 
 nrow(dpe)
 
 # Ce que deviennent la surface et la consommation après filtrage
 summary(dpe$surface_habitable_logement)
 summary(dpe$conso_5_usages_ef_energie_n1)
 names(dpe)
-table
+
 dpe_par_adresse <- dpe[,.N, by = cle]
 summary(dpe_par_adresse$N) ## on a toujours 1359 Dpe par adresse, on va verifie quelle est la cause. 
 
@@ -346,11 +352,13 @@ grep("n_dpe|numero|date|remplac", names(dpe), value = TRUE)
 # 1. Copies exactes : même numéro de DPE présent plusieurs fois
 sum(duplicated(dpe$numero_dpe))
 dpe <- unique(dpe, by = "numero_dpe")
+noter("Exact duplicates removed", dpe)    
 nrow(dpe)
 
 # 2. DPE remplacés : on retire les anciennes versions
 sum(dpe$numero_dpe %in% dpe$numero_dpe_remplace)
 dpe <- dpe[!numero_dpe %in% numero_dpe_remplace]
+noter("Replaced DPE removed", dpe) 
 nrow(dpe)
 
 # 3. Combien en reste-t-il à l'adresse suspecte ?
@@ -384,6 +392,7 @@ dpe[methode_application_dpe == methode_generee,
 nrow(dpe)
 dpe <- dpe[methode_application_dpe != methode_generee |
            date_etablissement_dpe == date_derniere_campagne]
+noter("Generated DPE: latest campaign only", dpe)
 nrow(dpe)
 
 # Vérification sur la résidence : on attend 214 DPE générés
@@ -444,6 +453,8 @@ nrow(dpe)
 dpe <- dpe[conso_elec_dpe > 0]
 nrow(dpe)
 
+noter("Outliers removed (> 500 kWh/m², zeros)", dpe)
+
 # Vérification : la moyenne doit se rapprocher de la médiane, le maximum passer sous 500
 summary(dpe$conso_elec_dpe)
 summary(dpe$conso_elec_dpe_m2)
@@ -452,6 +463,14 @@ summary(dpe$conso_elec_dpe_m2)
 
 
 # Sélection des variables — étape 1 : règles de filtrage
+
+
+
+```{r}
+codes_manquants <- c("Non affecté", "Non affecte", "NC", "Inconnu", "Non renseigné")
+for (v in names(dpe)) if (is.character(dpe[[v]]))
+  dpe[get(v) %in% codes_manquants, (v) := NA_character_]
+```
 
 ```{r}
 candidates_dpe <- c("surface_habitable_logement", "periode_construction",
@@ -494,7 +513,9 @@ colonnes_utiles <- c(
   # caractéristiques du logement
   "surface_habitable_logement", "periode_construction", "annee_construction",
   "type_energie_principale_chauffage", "type_energie_principale_ecs",
-  "type_installation_chauffage", "numero_etage_appartement"
+  "type_installation_chauffage", "numero_etage_appartement",
+  "code_postal_ban", "coordonnee_cartographique_x_ban", "coordonnee_cartographique_y_ban",
+  "complement_adresse_batiment"
 )
 
 # Noms absents du tableau (doit afficher character(0) ; sinon, corriger la liste)
@@ -502,6 +523,9 @@ setdiff(colonnes_utiles, names(dpe))
 
 dpe_leger <- dpe[, intersect(colonnes_utiles, names(dpe)), with = FALSE]
 dim(dpe_leger)
+
+
+
 ```
 
 
@@ -535,7 +559,50 @@ nrow(enedis_adresse)
 summary(enedis_adresse$conso_reelle_kwh)
 table(enedis_adresse$n_annees)
 ```
+# Tableau A 
+```{r}
+# Classe la plus fréquente d'un groupe (le "mode")
+mode_chr <- function(x) {
+  x <- as.character(x); x <- x[!is.na(x) & x != ""]
+  if (length(x) == 0) return(NA_character_)
+  names(which.max(table(x)))
+}
 
+# 1. On résume les DPE de chaque adresse
+dpe_adresse <- dpe_leger[, .(
+  n_dpe               = .N,
+  etiquette_mode      = mode_chr(etiquette_dpe),
+  nb_etiquettes       = uniqueN(etiquette_dpe),          # 1 = adresse homogène
+  part_F_G            = mean(etiquette_dpe %in% c("F", "G")),
+  conso_dpe_moy_kwh   = mean(conso_elec_dpe),
+  surface_moy         = mean(surface_habitable_logement),
+  chauffage_mode      = mode_chr(type_energie_principale_chauffage),
+  part_chauffage_elec = mean(type_energie_principale_chauffage == "Électricité", na.rm = TRUE),
+  periode_mode        = mode_chr(periode_construction),
+  part_dpe_generes    = mean(methode_application_dpe == methode_generee),
+  arrondissement      = mode_chr(code_postal_ban),
+  x_moy               = mean(coordonnee_cartographique_x_ban, na.rm = TRUE),
+  y_moy               = mean(coordonnee_cartographique_y_ban, na.rm = TRUE)
+), by = cle]
+
+# 2. Jointure avec Enedis
+tableau_a <- merge(dpe_adresse, enedis_adresse, by = "cle")
+tableau_a[, `:=`(
+  conso_reelle_m2    = conso_reelle_kwh / surface_moy,
+  taux_couverture    = n_dpe / nb_logements,             # part des logements qui ont un DPE
+  ecart_kwh          = conso_reelle_kwh - conso_dpe_moy_kwh,
+  ratio_reel_sur_dpe = conso_reelle_kwh / conso_dpe_moy_kwh
+)]
+tableau_a[, couverture_suspecte := taux_couverture > 1.5]  # plus de DPE que de logements
+
+dim(tableau_a)
+summary(tableau_a$taux_couverture)
+table(tableau_a$etiquette_mode, useNA = "ifany")
+
+# 3. Périmètre de l'analyse : adresses majoritairement chauffées à l'électricité
+tableau_a_elec <- tableau_a[chauffage_mode == "Électricité" & !couverture_suspecte]
+nrow(tableau_a_elec)
+```
 
 
 # Tableau B : une ligne par DPE
@@ -552,6 +619,22 @@ dim(tableau_b)
 # Contrôle : chaque adresse du tableau B se retrouve bien dans le tableau A
 #all(unique(tableau_b$cle) %in% tableau_a$cle)
 ```
+
+
+
+```{r}
+brut   <- dpe_complet
+filtre <- dpe
+final  <- tableau_a_elec[!is.na(conso_reelle_kwh) & !is.na(etiquette_mode)]
+final[, conso_reelle := conso_reelle_kwh]
+# le reste du bloc (stats, graphique, matrices) ne change pas
+
+```
+
+
+
+
+
 
 
 # Sélection des variables — étape 3 : confirmation par les données
@@ -579,6 +662,71 @@ selection_stabilite(
 )
 ```
 
+
+## Bloc final 
+```{r}
+library(ggplot2)
+
+# ---------- Périmètre final ----------
+final <- tableau_a[chauffage_mode == "Électricité" & !couverture_suspecte &
+                   !is.na(conso_reelle_kwh) & !is.na(etiquette_mode)]
+noter("Joined with Enedis (addresses)", tableau_a)
+noter("Final sample: electric-heated addresses", final)
+
+# ---------- SLIDE 7 et chiffres clés ----------
+print(suivi)
+chiffres_cles <- list(
+  taux_jointure_enedis = mean(unique(enedis$cle) %in% unique(dpe_complet$cle)),
+  dpe_par_adresse      = summary(dpe_complet[, .N, by = cle]$N),
+  classes_dpe_appart   = dpe[, .N, by = etiquette_dpe][order(etiquette_dpe)],
+  logements_couverts   = sum(final$nb_logements),
+  correlation_dpe_reel = cor(final$conso_dpe_moy_kwh, final$conso_reelle_kwh,
+                             method = "spearman"),
+  ratio_median_reel_sur_dpe = median(final$ratio_reel_sur_dpe, na.rm = TRUE)
+)
+print(chiffres_cles)
+
+# ---------- SLIDE 15 : moyennes par classe + IC 95 % ----------
+stats <- function(dt, var) {
+  dt[!is.na(get(var)), .(n = .N,
+      moyenne = mean(get(var)), mediane = median(get(var)),
+      ic_bas  = mean(get(var)) - 1.96 * sd(get(var)) / sqrt(.N),
+      ic_haut = mean(get(var)) + 1.96 * sd(get(var)) / sqrt(.N)),
+     by = .(classe = etiquette_mode)][order(classe)]
+}
+res_an <- stats(final, "conso_reelle_kwh")
+res_m2 <- stats(final, "conso_reelle_m2")
+print(res_an, digits = 4); print(res_m2, digits = 4)
+
+# Robustesse : adresses où tous les DPE ont la même classe
+res_an_homog <- stats(final[nb_etiquettes == 1], "conso_reelle_kwh")
+print(res_an_homog, digits = 4)
+
+couleurs_dpe <- c(A="#116530", B="#3a8f3f", C="#8dbf3f", D="#f2d03b",
+                  E="#f39c34", F="#dc6b2f", G="#bd2d2d")
+graph <- rbind(res_an[, .(classe, moyenne, ic_bas, ic_haut, unite = "kWh / year per dwelling")],
+               res_m2[, .(classe, moyenne, ic_bas, ic_haut, unite = "kWh / m² / year")])
+p <- ggplot(graph, aes(classe, moyenne, fill = classe)) +
+  geom_col(width = 0.7) +
+  geom_errorbar(aes(ymin = ic_bas, ymax = ic_haut), width = 0.25) +
+  facet_wrap(~ unite, scales = "free_y") +
+  scale_fill_manual(values = couleurs_dpe, guide = "none") +
+  labs(x = "DPE class (most frequent at the address)",
+       y = "Mean real consumption (Enedis)",
+       caption = "Lyon, electric-heated apartments, Enedis 2022-2025. Error bars: 95% CI") +
+  theme_minimal(base_size = 16)
+ggsave("graph_conso_par_classe.png", p, width = 12, height = 6, dpi = 200)
+
+# ---------- SLIDES 16 et 18 : matrices ----------
+mat_kwh <- outer(res_an$moyenne, res_an$moyenne, function(a, b) b - a)
+dimnames(mat_kwh) <- list(de = res_an$classe, vers = res_an$classe)
+prix_kwh  <- 0.2001                  # TRVE Base TTC <= 6 kVA, depuis le 1er août 2026
+mat_euros <- -mat_kwh * prix_kwh     # positif = économie en €/an
+print(round(mat_kwh)); print(round(mat_euros))
+
+# ---------- Test ----------
+print(kruskal.test(conso_reelle_m2 ~ etiquette_mode, data = final))
+```
 
 
 
